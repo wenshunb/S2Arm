@@ -17,10 +17,11 @@
 //   s2a-devpush <udid> <包名> launch [变量=值…]     起 App（先结束在跑的同包进程），带环境变量；打印 pid。Windows 测试台起局 / 只解包用（Mac 用 devicectl）：
 //     经 lockdown 的 CoreDeviceProxy 建用户态隧道（不要管理员、不装驱动）→ RSD → CoreDevice app_service（同 Xcode / devicectl 的起 App 服务；iOS 17+，要开发者模式与已挂开发者镜像）
 // 退出码：0 成功；1 连不上 / 读写失败（错误打到标准错误）
-// S2A_DEVPUSH_PROGRESS=1：put / put-tar（及本地 tar 对照）约每秒输出 S2A_DEVPUSH_PROGRESS <已刷出有效载荷字节>，不含 tar 头与补齐。
+// S2A_DEVPUSH_PROGRESS=1：put / put-at / put-tar（及本地 tar 对照）约每秒输出 S2A_DEVPUSH_PROGRESS <已刷出有效载荷字节>，不含 tar 头与补齐（put / put-at 只算手机已回成功的字节）。
+// put / put-at 单连接流水写（见 write_pipelined）：S2A_DEVPUSH_PACKET（每包字节）、S2A_DEVPUSH_INFLIGHT（在途包数）、S2A_DEVPUSH_SNDBUF（套接字发送缓冲，0 = 不改）可改
 // 和手机读写文件的操作连续 STALL_SECONDS 秒没有任何进展（一块都没写进去）就报错退 1：连接中途断了（拔线、Wi-Fi 断开、推送中途 App 被重装），
 //   AFC 会一直阻塞不返回，原先整个装机就停在那里没有任何输出（真机实测进度停在 86%、20 分钟不动）。S2A_DEVPUSH_STALL_SECONDS 可改（单测用）
-use idevice::{IdeviceService, afc::opcode::AfcFopenMode, core_device::CoreDeviceServiceClient, core_device_proxy::CoreDeviceProxy, house_arrest::HouseArrestClient, rsd::RsdHandshake, usbmuxd::{UsbmuxdAddr, UsbmuxdConnection}};
+use idevice::{IdeviceService, afc::{errors::AfcError, opcode::{AfcFopenMode, AfcOpcode}, packet::AfcPacket}, core_device::CoreDeviceServiceClient, core_device_proxy::CoreDeviceProxy, house_arrest::HouseArrestClient, rsd::RsdHandshake, usbmuxd::{UsbmuxdAddr, UsbmuxdConnection}};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use std::time::{Duration, Instant};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
@@ -95,27 +96,6 @@ mod progress_tests {
         assert!(!stalled(5_000, 1_000, limit));    // 进展时刻比「现在」还新（并发写入）：不算
     }
 
-    #[tokio::test]
-    async fn every_written_chunk_marks_progress_even_when_not_reporting() {
-        // 不开字节进度上报（S2A_DEVPUSH_PROGRESS 没设）也要每写进一块就更新进展时刻，否则看门狗会把正常的长传输判成卡住
-        let alive = Arc::new(AtomicU64::new(0));
-        let mut p = Progress { enabled: false, last: Instant::now(), interval: Duration::ZERO, emit: |_| {}, alive: alive.clone() };
-        std::thread::sleep(Duration::from_millis(20));
-        let input = vec![7u8; (1 << 20) + 1]; let mut output = Vec::new();
-        write_file(&mut input.as_slice(), &mut output, &mut p).await.unwrap();
-        assert!(alive.load(Ordering::Relaxed) >= 20, "写入后进展时刻没更新：{}", alive.load(Ordering::Relaxed));
-        assert_eq!(output, input);
-    }
-
-    #[tokio::test]
-    async fn file_reports_chunks_before_eof_and_preserves_bytes() {
-        let input = vec![42u8; (2 << 20) + 3]; let mut output = Vec::new(); let mut seen = Vec::new();
-        let n = write_file(&mut input.as_slice(), &mut output, &mut recorder(&mut seen)).await.unwrap();
-        assert_eq!(n, 2_097_155);
-        assert_eq!(seen, [1_048_576, 2_097_152, 2_097_155]);
-        assert_eq!(output, input);
-    }
-
     struct FlushFails;
     impl AsyncWrite for FlushFails {
         fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> { Poll::Ready(Ok(b.len())) }
@@ -123,11 +103,184 @@ mod progress_tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
     }
 
+    /// 替身 AFC 连接：发出的数据接在一起记下；回包按发出顺序给序号，第 fail_at 个回包是错误码；记下同时在途的最大包数与事件顺序
+    struct Pipe { data: Vec<u8>, next: u64, acked: u64, flying: usize, max_flying: usize, fail_at: Option<u64>, bad_num: bool, log: std::rc::Rc<std::cell::RefCell<Vec<String>>> }
+
+    fn pipe(log: &std::rc::Rc<std::cell::RefCell<Vec<String>>>) -> Pipe {
+        Pipe { data: Vec::new(), next: 100, acked: 100, flying: 0, max_flying: 0, fail_at: None, bad_num: false, log: log.clone() }
+    }
+
+    impl WritePipe for Pipe {
+        async fn send_write(&mut self, d: &[u8]) -> Result<u64, String> {
+            self.data.extend_from_slice(d); self.flying += 1; self.max_flying = self.max_flying.max(self.flying);
+            self.log.borrow_mut().push(format!("发 {}", self.next)); self.next += 1; Ok(self.next - 1)
+        }
+        async fn recv_ack(&mut self) -> Result<u64, String> {
+            let n = self.acked; self.acked += 1; self.flying -= 1;
+            self.log.borrow_mut().push(format!("回 {n}"));
+            if self.fail_at == Some(n) { return Err("afc error: No space left".into()); }
+            Ok(if self.bad_num { n + 1 } else { n })
+        }
+    }
+
+    struct Mem<'a>(&'a [u8], usize);
+    impl Chunks for Mem<'_> {
+        async fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
+            if self.0.is_empty() { return Ok(None); }
+            let k = self.1.min(self.0.len()); let (a, b) = self.0.split_at(k); self.0 = b; Ok(Some(a.to_vec()))
+        }
+    }
+
     #[tokio::test]
-    async fn failed_flush_does_not_report_buffered_bytes() {
-        let mut seen = Vec::new();
-        assert!(write_file(&mut &b"abc"[..], &mut FlushFails, &mut recorder(&mut seen)).await.is_err());
+    async fn pipelined_reports_only_replied_bytes_in_order_and_preserves_bytes() {
+        // 期望手写：2 MB + 3 字节、每包 1 MB、至多 4 个在途 → 三个包先全发出，进度只在各自回包之后、按序 1 MB / 2 MB / 全长
+        let input: Vec<u8> = (0..(2u32 << 20) + 3).map(|i| (i * 7 % 251) as u8).collect();
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut p = pipe(&log); let mut seen = Vec::new();
+        {
+            let log2 = log.clone();
+            let mut pr = Progress { enabled: true, last: Instant::now(), interval: Duration::ZERO, emit: |n| { seen.push(n); log2.borrow_mut().push(format!("进度 {n}")); }, alive: Arc::new(AtomicU64::new(0)) };
+            let n = write_pipelined(&mut p, &mut Mem(&input, 1 << 20), 4, &mut pr).await.unwrap();
+            assert_eq!(n, 2_097_155);
+        }
+        assert_eq!(seen, [1_048_576, 2_097_152, 2_097_155]);
+        assert_eq!(p.data, input);
+        assert_eq!(p.max_flying, 3);
+        assert_eq!(*log.borrow(), ["发 100", "发 101", "发 102", "回 100", "进度 1048576", "回 101", "进度 2097152", "回 102", "进度 2097155"]);
+    }
+
+    #[tokio::test]
+    async fn pipelined_never_exceeds_the_in_flight_limit() {
+        let input = vec![1u8; 10 * 1000 + 1];
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut p = pipe(&log); let mut seen = Vec::new();
+        write_pipelined(&mut p, &mut Mem(&input, 1000), 3, &mut recorder(&mut seen)).await.unwrap();
+        assert_eq!(p.max_flying, 3);
+        assert_eq!(seen.len(), 11);
+        assert!(seen.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(*seen.last().unwrap(), 10_001);
+        assert_eq!(p.data, input);
+    }
+
+    #[tokio::test]
+    async fn pipelined_failed_reply_is_not_counted() {
+        // 第二个包回错误码（手机写满）：只算第一个包，在途的第三个包即使发出去了也不算；报错带 AFC 原文（tools/push_pack.py 按「No space left」认写满）
+        let input = vec![9u8; 3 << 20];
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut p = pipe(&log); p.fail_at = Some(101); let mut seen = Vec::new();
+        let e = write_pipelined(&mut p, &mut Mem(&input, 1 << 20), 4, &mut recorder(&mut seen)).await.unwrap_err();
+        assert!(e.contains("No space left"), "{e}");
+        assert_eq!(seen, [1_048_576]);
+    }
+
+    #[tokio::test]
+    async fn pipelined_rejects_out_of_order_reply() {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut p = pipe(&log); p.bad_num = true; let mut seen = Vec::new();
+        let e = write_pipelined(&mut p, &mut Mem(&[1u8; 10], 4), 2, &mut recorder(&mut seen)).await.unwrap_err();
+        assert!(e.contains("回包序号 101，应为 100"), "{e}");
         assert!(seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pipelined_empty_file_sends_nothing() {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut p = pipe(&log); let mut seen = Vec::new();
+        assert_eq!(write_pipelined(&mut p, &mut Mem(&[], 4), 4, &mut recorder(&mut seen)).await.unwrap(), 0);
+        assert!(log.borrow().is_empty() && seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_replied_packet_marks_progress_even_when_not_reporting() {
+        // 不开字节进度上报（S2A_DEVPUSH_PROGRESS 没设）也要每确认一个包就更新进展时刻，否则看门狗会把正常的长传输判成卡住
+        let alive = Arc::new(AtomicU64::new(0));
+        let mut pr = Progress { enabled: false, last: Instant::now(), interval: Duration::ZERO, emit: |_| {}, alive: alive.clone() };
+        std::thread::sleep(Duration::from_millis(20));
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut p = pipe(&log);
+        write_pipelined(&mut p, &mut Mem(&[7u8; 5], 2), 2, &mut pr).await.unwrap();
+        assert!(alive.load(Ordering::Relaxed) >= 20, "写入后进展时刻没更新：{}", alive.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn failed_flush_does_not_report_buffered_bytes() {   // put-tar 仍经缓冲写：刷不出去的字节不上报
+        let mut seen = Vec::new();
+        assert!(recorder(&mut seen).report(&mut FlushFails, 3).await.is_err());
+        assert!(seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_ahead_cuts_file_into_packets_with_odd_tail() {
+        let path = std::env::temp_dir().join(format!("s2a-readahead-{}", std::process::id()));
+        let input: Vec<u8> = (0..10_007u32).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&path, &input).unwrap();
+        let mut r = ReadAhead::spawn(std::fs::File::open(&path).unwrap(), 4096, 2);
+        let mut sizes = Vec::new(); let mut got = Vec::new();
+        while let Some(b) = r.next().await.unwrap() { sizes.push(b.len()); got.extend(b); }
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(sizes, [4096, 4096, 1815]);
+        assert_eq!(got, input);
+    }
+
+    /// 内存里的假 AFC 服务：按线上格式解包，记下（操作码、头部负载、数据），回 Status 0 或 FileOpenRes（句柄 7），回包带原序号
+    async fn fake_afc(mut s: tokio::io::DuplexStream) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
+        let mut seen = Vec::new();
+        loop {
+            let mut h = [0u8; 40];
+            if s.read_exact(&mut h).await.is_err() { return seen; }
+            let f = |i: usize| u64::from_le_bytes(h[i * 8..i * 8 + 8].try_into().unwrap());
+            assert_eq!(f(0), idevice::afc::MAGIC);
+            let (entire, hl, num, op) = (f(1), f(2), f(3), f(4));
+            let mut hp = vec![0u8; (hl - 40) as usize]; s.read_exact(&mut hp).await.unwrap();
+            let mut data = vec![0u8; (entire - hl) as usize]; s.read_exact(&mut data).await.unwrap();
+            seen.push((op, hp, data));
+            let (rop, rp) = if op == AfcOpcode::FileOpen as u64 { (AfcOpcode::FileOpenRes as u64, 7u64) } else { (AfcOpcode::Status as u64, 0u64) };
+            let mut r = Vec::new();
+            for v in [idevice::afc::MAGIC, 48, 48, num, rop, rp] { r.extend_from_slice(&v.to_le_bytes()); }
+            s.write_all(&r).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_afc_wire_format_open_seek_pipelined_write_close() {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(fake_afc(b));
+        let input: Vec<u8> = (0..300_001u32).map(|i| (i % 241) as u8).collect();
+        {
+            let mut dev = idevice::Idevice::new(Box::new(a), "test");
+            let mut raw = RawAfc::new(&mut dev);
+            raw.open("Library/x/game.img", AfcFopenMode::Rw).await.unwrap();
+            raw.seek(4096).await.unwrap();
+            let mut seen = Vec::new();
+            assert_eq!(write_pipelined(&mut raw, &mut Mem(&input, 100_000), 3, &mut recorder(&mut seen)).await.unwrap(), 300_001);
+            raw.close().await.unwrap();
+        }
+        let seen = server.await.unwrap();
+        let ops: Vec<u64> = seen.iter().map(|s| s.0).collect();
+        let (open, seek, write, close) = (AfcOpcode::FileOpen as u64, AfcOpcode::FileSeek as u64, AfcOpcode::Write as u64, AfcOpcode::FileClose as u64);
+        assert_eq!(ops, [open, seek, write, write, write, write, close]);
+        assert_eq!(seen[0].1, [&(AfcFopenMode::Rw as u64).to_le_bytes()[..], b"Library/x/game.img"].concat());
+        assert_eq!(seen[1].1, [7u64.to_le_bytes(), 0u64.to_le_bytes(), 4096u64.to_le_bytes()].concat());
+        assert!(seen[2..6].iter().all(|s| s.1 == 7u64.to_le_bytes()));
+        assert_eq!(seen[2..6].iter().flat_map(|s| s.2.clone()).collect::<Vec<u8>>(), input);
+        assert_eq!(seen[6].1, 7u64.to_le_bytes());
+    }
+
+    #[tokio::test]
+    async fn raw_afc_error_status_keeps_afc_wording() {   // 打开被拒：报错原文仍是「afc error: Permission denied」（tools/push_pack.py DENIED 按它认）
+        let (a, mut b) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let mut h = [0u8; 40]; b.read_exact(&mut h).await.unwrap();
+            let hl = u64::from_le_bytes(h[16..24].try_into().unwrap()); let num = u64::from_le_bytes(h[24..32].try_into().unwrap());
+            let mut hp = vec![0u8; (hl - 40) as usize]; b.read_exact(&mut hp).await.unwrap();
+            let mut r = Vec::new();
+            for v in [idevice::afc::MAGIC, 48, 48, num, AfcOpcode::Status as u64, 10] { r.extend_from_slice(&v.to_le_bytes()); }
+            b.write_all(&r).await.unwrap();
+        });
+        let mut dev = idevice::Idevice::new(Box::new(a), "test");
+        let e = RawAfc::new(&mut dev).open("x", AfcFopenMode::WrOnly).await.unwrap_err();
+        server.await.unwrap();
+        assert_eq!(e, "afc error: Permission denied");
     }
 
     #[tokio::test]
@@ -162,18 +315,182 @@ mod progress_tests {
     }
 }
 
-async fn write_file<R: AsyncRead + Unpin, W: AsyncWrite + Unpin, F: FnMut(u64)>(src: &mut R, dst: &mut W, progress: &mut Progress<F>) -> Result<u64, String> {
-    let mut w = tokio::io::BufWriter::with_capacity(4 << 20, dst);
-    let mut buf = vec![0u8; 1 << 20]; let mut total = 0;
-    loop {
-        let n = src.read(&mut buf).await.map_err(|e| format!("读文件失败：{e}"))?;
-        if n == 0 { break; }
-        w.write_all(&buf[..n]).await.map_err(|e| format!("写文件失败：{e}"))?;
-        total += n as u64;
-        progress.report(&mut w, total).await?;
+
+// ---- 单连接流水写（put / put-at）----
+// idevice（钉的提交）的文件写每 1 MB 一个 Write 包、等回包再发下一个：同一时刻只有一个请求在途，吞吐受往返延迟限制。
+//   这里直接在 house_arrest 给的 AFC 连接上收发 AFC 包（AfcClient.idevice、AfcPacket、afc::MAGIC 都是公开的，不改 idevice）：
+//   包可以更大，也可以同时有几个 Write 在途。仍是同一个文件句柄上按顺序的 Write（0x10），AFC 服务按收到的顺序逐个处理，
+//   文件按顺序增长、中间不会有洞；进度与看门狗只认收到成功回包的字节（回包按序号依次核对），
+//   中途断了，机上长度不小于已确认的字节、且之前全是写好的数据，tools/push_pack.py 按机上长度续传的口径不变。
+// 读数（12-02，Windows 11 + Apple Devices，iPad M2 USB-C 10 Gb/s，2 GiB 随机文件推进 App 容器，MiB/s，四种交替各 3 轮）：
+//   原做法（idevice 文件写：1 MB 一包、一问一答、缺省套接字）51.1 / 53.2 / 53.6；只放大发送缓冲（1 MB×1）96.2 / 96.4 / 97.8；
+//   只流水（128 KB×16、缺省套接字）97.4 / 99.5 / 102.6；两样都上（现缺省）110.6 / 111.1 / 111.1。
+//   在途总字节大了反而掉速（同日单轮：1 MB×16 35、4 MB×4 42、16 MB×1 53；64 KB×16 108、128 KB×16 111），故取小包多在途、在途总量 2 MB
+const PACKET: usize = 128 << 10;  // 每个 Write 包的数据字节；S2A_DEVPUSH_PACKET 可改
+const IN_FLIGHT: usize = 16;      // 同时在途的 Write 包数；S2A_DEVPUSH_INFLIGHT 可改（1 = 原来的一问一答）
+const SNDBUF: u32 = 8 << 20;      // 连设备服务的套接字发送缓冲；S2A_DEVPUSH_SNDBUF 可改，0 = 用 idevice 缺省的套接字
+
+fn env_num<T: std::str::FromStr>(k: &str, d: T) -> T { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }
+
+/// 一条 AFC 连接上「发一个 Write 包（返回它的序号）/ 收下一个回包（返回序号，错误码 → Err）」：真机是 RawAfc，单测用替身
+trait WritePipe {
+    async fn send_write(&mut self, data: &[u8]) -> Result<u64, String>;
+    async fn recv_ack(&mut self) -> Result<u64, String>;
+}
+
+/// 本地文件按包大小切好的块；读完 → None
+trait Chunks { async fn next(&mut self) -> Result<Option<Vec<u8>>, String>; }
+
+/// 另起线程预读本地文件：读本地与收发 AFC 包重叠，至多先读 ahead 块（2 GiB 实测读本地共约 0.6 秒，预读只省几个百分点）
+struct ReadAhead(tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>);
+
+impl ReadAhead {
+    fn spawn(mut f: std::fs::File, packet: usize, ahead: usize) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(ahead.max(1));
+        std::thread::spawn(move || loop {
+            let mut buf = vec![0u8; packet]; let mut n = 0;
+            while n < packet {
+                match std::io::Read::read(&mut f, &mut buf[n..]) {
+                    Ok(0) => break,
+                    Ok(k) => n += k,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => { let _ = tx.blocking_send(Err(e)); return; }
+                }
+            }
+            if n == 0 { return; }
+            buf.truncate(n);
+            if tx.blocking_send(Ok(buf)).is_err() || n < packet { return; }
+        });
+        ReadAhead(rx)
     }
-    w.flush().await.map_err(|e| format!("写文件失败：{e}"))?;
-    Ok(total)
+}
+
+impl Chunks for ReadAhead {
+    async fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self.0.recv().await { None => Ok(None), Some(Ok(b)) => Ok(Some(b)), Some(Err(e)) => Err(format!("读文件失败：{e}")) }
+    }
+}
+
+
+/// 流水写：至多 depth 个 Write 在途；回包按发出顺序逐个核对序号，只把已确认的字节记进度 → 写进去的字节数
+async fn write_pipelined<P: WritePipe, C: Chunks, F: FnMut(u64)>(pipe: &mut P, src: &mut C, depth: usize, progress: &mut Progress<F>) -> Result<u64, String> {
+    let mut flying = std::collections::VecDeque::new();
+    let (mut acked, mut eof) = (0u64, false);
+    let mut sink = tokio::io::sink();
+    loop {
+        while !eof && flying.len() < depth.max(1) {
+            match src.next().await? {
+                None => eof = true,
+                Some(buf) => { let num = pipe.send_write(&buf).await?; flying.push_back((num, buf.len() as u64)); }
+            }
+        }
+        let Some((want, len)) = flying.pop_front() else { return Ok(acked) };
+        let got = pipe.recv_ack().await?;
+        if got != want { return Err(format!("AFC 回包序号 {got}，应为 {want}")); }
+        acked += len;
+        progress.report(&mut sink, acked).await?;
+    }
+}
+
+/// 直接收发 AFC 包（建目录 / 打开 / 定位 / 写 / 关）。序号自己记、回包按序号核对：手机原样回带请求的序号，
+///   不要求和 idevice 自己的计数接续（12-02 iPad M2 实测起手序号 0 / 5 / 1000 / 2^32 都照常写入）
+struct RawAfc<'a> { dev: &'a mut idevice::Idevice, num: u64, fd: u64 }
+
+impl<'a> RawAfc<'a> {
+    fn new(dev: &'a mut idevice::Idevice) -> Self { RawAfc { dev, num: 0, fd: 0 } }
+
+    async fn mk_dir(&mut self, path: &str) -> Result<(), String> { self.call(AfcOpcode::MakeDir, path.as_bytes()).await.map(|_| ()) }
+
+    fn header(&mut self, op: AfcOpcode, header_payload: usize, data: usize) -> ([u8; 40], u64) {
+        let hl = 40 + header_payload as u64;
+        let mut h = [0u8; 40];
+        for (i, v) in [idevice::afc::MAGIC, hl + data as u64, hl, self.num, op as u64].into_iter().enumerate() { h[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes()); }
+        self.num += 1;
+        (h, self.num - 1)
+    }
+
+    async fn send(&mut self, op: AfcOpcode, header_payload: &[u8], data: &[u8]) -> Result<u64, String> {
+        let (h, num) = self.header(op, header_payload.len(), data.len());
+        // 空片要剔掉：idevice send_raw_vectored 遇到末尾的空片会发一次 0 字节写、报 WriteZero（不带数据的请求就是这样）
+        let bufs: Vec<_> = [&h[..], header_payload, data].into_iter().filter(|b| !b.is_empty()).map(std::io::IoSlice::new).collect();
+        self.dev.send_raw_vectored(&bufs).await.map_err(|e| e.to_string())?;
+        Ok(num)
+    }
+
+    async fn recv(&mut self) -> Result<AfcPacket, String> {
+        let p = AfcPacket::read(self.dev).await.map_err(|e| e.to_string())?;
+        if p.header.operation == AfcOpcode::Status {
+            let code = p.header_payload.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or("AFC 回包太短")?;
+            if code != 0 { return Err(idevice::IdeviceError::Afc(AfcError::from(code)).to_string()); }
+        }
+        Ok(p)
+    }
+
+    async fn call(&mut self, op: AfcOpcode, header_payload: &[u8]) -> Result<AfcPacket, String> {
+        let num = self.send(op, header_payload, &[]).await?;
+        let p = self.recv().await?;
+        if p.header.packet_num != num { return Err(format!("AFC 回包序号 {}，应为 {num}", p.header.packet_num)); }
+        Ok(p)
+    }
+
+    async fn open(&mut self, path: &str, mode: AfcFopenMode) -> Result<(), String> {
+        let mut hp = (mode as u64).to_le_bytes().to_vec(); hp.extend(path.as_bytes());
+        let p = self.call(AfcOpcode::FileOpen, &hp).await?;
+        self.fd = p.header_payload.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or("AFC 打开文件的回包里没有句柄")?;
+        Ok(())
+    }
+
+    async fn seek(&mut self, off: u64) -> Result<(), String> {   // SEEK_SET
+        let hp = [self.fd.to_le_bytes(), 0u64.to_le_bytes(), off.to_le_bytes()].concat();
+        self.call(AfcOpcode::FileSeek, &hp).await.map(|_| ())
+    }
+
+    async fn close(&mut self) -> Result<(), String> { let fd = self.fd.to_le_bytes(); self.call(AfcOpcode::FileClose, &fd).await.map(|_| ()) }
+}
+
+impl WritePipe for RawAfc<'_> {
+    async fn send_write(&mut self, data: &[u8]) -> Result<u64, String> { let fd = self.fd.to_le_bytes(); self.send(AfcOpcode::Write, &fd, data).await }
+    async fn recv_ack(&mut self) -> Result<u64, String> { Ok(self.recv().await?.header.packet_num) }
+}
+
+/// put / put-at 共用：本地 local 从 off 起写进机上 remote 的 off 处（put：off = 0、WrOnly 截短、先逐级建父目录；put-at：Rw 不截短）→ 写进去的字节数
+async fn push_file(afc: &mut idevice::afc::AfcClient, local: &str, remote: &str, off: u64, mode: AfcFopenMode, mkdirs: bool) -> Result<u64, String> {
+    let (packet, depth) = (env_num("S2A_DEVPUSH_PACKET", PACKET).max(1), env_num("S2A_DEVPUSH_INFLIGHT", IN_FLIGHT).max(1));
+    let mut f = std::fs::File::open(local).map_err(|e| format!("读不了 {local}：{e}"))?;   // 流式：镜像可达十几 GB，不整份读进内存
+    if off > 0 { std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(off)).map_err(|e| format!("读 {local} 定位失败：{e}"))?; }
+    let mut raw = RawAfc::new(&mut afc.idevice);
+    if mkdirs {
+        let mut parts: Vec<&str> = remote.split('/').filter(|p| !p.is_empty()).collect(); parts.pop();
+        for k in 1..=parts.len() { let _ = raw.mk_dir(&parts[..k].join("/")).await; }
+    }
+    raw.open(remote, mode).await.map_err(|e| format!("打不开 {remote}：{e}"))?;
+    if off > 0 { raw.seek(off).await.map_err(|e| format!("{remote} 定位失败：{e}"))?; }
+    let n = write_pipelined(&mut raw, &mut ReadAhead::spawn(f, packet, 2), depth, &mut progress()).await.map_err(|e| format!("写文件失败：{e}"))?;
+    raw.close().await.map_err(|e| format!("关文件失败：{e}"))?;
+    Ok(n)
+}
+
+/// 连 Apple 设备服务的套接字：idevice 用缺省的 TcpStream、一个 AFC 包按 64 KB 分片非阻塞 send，
+///   缺省发送缓冲（Windows 64 KB）下每片都要等对端读走；这里放大发送缓冲、关 Nagle，再交 usbmuxd Connect（读数见 PACKET 处）。
+///   只在设备服务走 TCP（Windows）时生效；Unix 套接字（Mac / Linux）照旧用 idevice 自己的连接
+#[derive(Debug, Clone)]
+struct MuxProvider { inner: idevice::provider::UsbmuxdProvider, sndbuf: u32 }
+
+impl idevice::provider::IdeviceProvider for MuxProvider {
+    fn connect(&self, port: u16) -> std::pin::Pin<Box<dyn Future<Output = Result<idevice::Idevice, idevice::IdeviceError>> + Send>> {
+        let (inner, sndbuf) = (self.inner.clone(), self.sndbuf);
+        Box::pin(async move {
+            #[allow(unreachable_patterns)]
+            let addr = match inner.addr { UsbmuxdAddr::TcpSocket(a) if sndbuf > 0 => a, _ => return inner.connect(port).await };
+            let s = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+            s.set_send_buffer_size(sndbuf)?;
+            let s = s.connect(addr).await?;
+            s.set_nodelay(true)?;
+            UsbmuxdConnection::new(Box::new(s), inner.tag).connect_to_device(inner.device_id, port, inner.label.clone()).await
+        })
+    }
+    fn label(&self) -> &str { &self.inner.label }
+    fn get_pairing_file(&self) -> std::pin::Pin<Box<dyn Future<Output = Result<idevice::pairing_file::PairingFile, idevice::IdeviceError>> + Send>> { self.inner.get_pairing_file() }
 }
 
 // pax tar（11-06 Windows 端到端线：push_win 原先每批先在出包机盘上打 1 GB 临时 tar 再整文件写进手机，和同机出包抢盘，01007EF00011E000推包最慢 4.6 MB/s）：
@@ -365,13 +682,14 @@ async fn run(a: &[String]) -> Result<(), String> {
         println!("install {} 完成", a[4]);
         return Ok(());
     }
-    let ha = HouseArrestClient::connect(&provider).await.map_err(|e| format!("house_arrest 连不上：{e}"))?;
+    let mux = MuxProvider { inner: provider.clone(), sndbuf: env_num("S2A_DEVPUSH_SNDBUF", SNDBUF) };
+    let ha = HouseArrestClient::connect(&mux).await.map_err(|e| format!("house_arrest 连不上：{e}"))?;
     let mut afc = match ha.vend_container(bundle.clone()).await {
         Ok(afc) => afc,
         // 不是开发签名的 App（自签玩家用发布证书签的）进不了整个容器，但打开了「文件共享」的 App 可以只进 Documents（VendDocuments）：
         //   路径照样是 Documents/…，只是 Documents 以外的读写会被拒。自签导出「推到手机」只写 Documents/放这里导入，够用
         Err(_) if std::env::var("S2A_DEVPUSH_DOCUMENTS").is_ok_and(|v| v == "1") => {
-            HouseArrestClient::connect(&provider).await.map_err(|e| format!("house_arrest 连不上：{e}"))?
+            HouseArrestClient::connect(&mux).await.map_err(|e| format!("house_arrest 连不上：{e}"))?
                 .vend_documents(bundle.clone()).await.map_err(|e| format!("进不了 {bundle} 的 Documents（App 没打开文件共享或没装）：{e}"))?
         }
         Err(e) => {
@@ -391,25 +709,14 @@ async fn run(a: &[String]) -> Result<(), String> {
     match op {
         "put" => {
             let (local, remote) = (&a[4], a[5].trim_start_matches('/').to_string());
-            let mut parts: Vec<&str> = remote.split('/').collect(); parts.pop();
-            let mut cur = String::new();
-            for p in parts { if p.is_empty() { continue; } cur = if cur.is_empty() { p.to_string() } else { format!("{cur}/{p}") }; let _ = afc.mk_dir(cur.clone()).await; }
-            let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("读不了 {local}：{e}"))?;   // 流式：镜像可达十几 GB，不整份读进内存
-            let f = afc.open(remote.clone(), AfcFopenMode::WrOnly).await.map_err(|e| format!("打不开 {remote}：{e}"))?;
-            let mut f = Box::pin(f);
-            let total = write_file(&mut src, &mut f, &mut progress()).await.map_err(|e| format!("推 {remote} 失败：{e}"))?;
+            let total = push_file(&mut afc, local, &remote, 0, AfcFopenMode::WrOnly, true).await.map_err(|e| format!("推 {remote} 失败：{e}"))?;
             println!("put {total} 字节 → {remote}");
         }
         "put-at" => {   // 单文件 IMG 断点续传（v0.3.0）：机上已有前 offset 字节是同一份（调用方按 head 核过头），本地从 offset 起接着写进机上同一位置；
             //   不截短（r+ 打开），调用方只在机上长度 ≤ 本地长度时用，写完由调用方再核总长
             let (local, remote) = (&a[4], a[5].trim_start_matches('/').to_string());
             let off: u64 = a.get(6).and_then(|v| v.parse().ok()).ok_or("put-at 缺偏移")?;
-            let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("读不了 {local}：{e}"))?;
-            src.seek(std::io::SeekFrom::Start(off)).await.map_err(|e| format!("读 {local} 定位失败：{e}"))?;
-            let f = afc.open(remote.clone(), AfcFopenMode::Rw).await.map_err(|e| format!("打不开 {remote}：{e}"))?;
-            let mut f = Box::pin(f);
-            f.seek(std::io::SeekFrom::Start(off)).await.map_err(|e| format!("{remote} 定位失败：{e}"))?;
-            let total = write_file(&mut src, &mut f, &mut progress()).await.map_err(|e| format!("续推 {remote} 失败：{e}"))?;
+            let total = push_file(&mut afc, local, &remote, off, AfcFopenMode::Rw, false).await.map_err(|e| format!("续推 {remote} 失败：{e}"))?;
             println!("put-at {off}+{total} 字节 → {remote}");
         }
         "head" => {   // 机上文件的长度与开头至多 n 字节写到本地（续传前核是不是同一份 IMG）：不在 → 打「head -1」、退 0

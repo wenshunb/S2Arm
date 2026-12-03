@@ -11,7 +11,7 @@ license = "Apache-2.0"
 idevice = { git = "https://github.com/jkcoxson/idevice", rev = "5171e34e3a236842af1160a84d955d037ddca3af", default-features = false, features = ["house_arrest", "installation_proxy", "usbmuxd", "ring", "core_device", "core_device_proxy", "rsd", "tunnel_tcp_stack", "dvt", "pair"] }   # launch 用 core_device + core_device_proxy + rsd + 用户态隧道；dvt：钉的提交里 core_device 引用了它却没声明依赖
 uuid = { version = "1", features = ["v4"] }   # 配对时的主机编号（idevice 已依赖同一版本）
 plist = "1"   # launch 的环境变量字典（idevice 已依赖同一版本）
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "fs"] }   # idevice 的 AFC 用 block_in_place（要多线程运行时）
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "fs", "io-util", "net", "sync"] }   # idevice 的 AFC 用 block_in_place（要多线程运行时）；net：自己建连设备服务的套接字（放大发送缓冲）；sync：预读本地文件的通道
 
 [profile.release]
 strip = true
